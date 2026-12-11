@@ -1,12 +1,9 @@
-"""Сборка отчёта на ОДНУ страницу A4: заголовок, текст, фото сеткой. Выход: PDF и DOCX."""
+"""Сборка отчёта на ОДНУ страницу A4: заголовок, текст, фото сеткой. Выход: PDF (ru/en/he)."""
 import io
 import math
 import os
 from dataclasses import dataclass, field
 
-from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Mm, Pt, RGBColor
 from PIL import Image
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -15,6 +12,8 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
+
+from rtl import to_visual
 
 PAGE_W, PAGE_H = A4
 MARGIN = 15 * mm
@@ -109,6 +108,7 @@ class Report:
     team: str = ""
     date: str = ""
     photos: list = field(default_factory=list)  # JPEG-байты
+    lang: str = "ru"
 
     @property
     def meta(self):
@@ -126,6 +126,7 @@ class Layout:
     box_w: float
     box_h: float
     sizes: list  # (w, h) в pt для каждого фото
+    rtl: bool = False
 
 
 def _photo_layout(img_sizes, avail_h, max_cols=4):
@@ -149,7 +150,7 @@ def _photo_layout(img_sizes, avail_h, max_cols=4):
     return best
 
 
-def compute_layout(r: Report) -> Layout:
+def _compute_layout(r: Report) -> Layout:
     _ensure_fonts()
     content_w = PAGE_W - 2 * MARGIN
     content_h = PAGE_H - 2 * MARGIN - 4 * mm  # запас снизу
@@ -187,6 +188,19 @@ def compute_layout(r: Report) -> Layout:
     return Layout(font, body, lines, title_lines, meta_lines, pl[1], pl[2], pl[3], pl[4])
 
 
+def compute_layout(r: Report) -> Layout:
+    L = _compute_layout(r)
+    L.rtl = r.lang == "he"
+    return L
+
+
+def _text(c, x_left, y, line, rtl):
+    if rtl:
+        c.drawRightString(PAGE_W - MARGIN, y, to_visual(line))
+    else:
+        c.drawString(x_left, y, line)
+
+
 def build_pdf(r: Report, L: Layout) -> bytes:
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
@@ -196,13 +210,13 @@ def build_pdf(r: Report, L: Layout) -> bytes:
     c.setFont(BOLD, 16)
     for line in L.title_lines:
         y -= 16
-        c.drawString(MARGIN, y, line)
+        _text(c, MARGIN, y, line, L.rtl)
         y -= 4
     c.setFont(FONT, 9)
     c.setFillGray(0.4)
     for line in L.meta_lines:
         y -= 11
-        c.drawString(MARGIN, y, line)
+        _text(c, MARGIN, y, line, L.rtl)
     c.setFillGray(0)
     y -= 8
     c.setLineWidth(0.6)
@@ -212,7 +226,7 @@ def build_pdf(r: Report, L: Layout) -> bytes:
     c.setFont(FONT, L.font)
     for line in L.lines:
         y -= L.font * LEAD
-        c.drawString(MARGIN, y, line)
+        _text(c, MARGIN, y, line, L.rtl)
     if L.lines:
         y -= GAP
 
@@ -227,63 +241,7 @@ def build_pdf(r: Report, L: Layout) -> bytes:
     return buf.getvalue()
 
 
-def build_docx(r: Report, L: Layout) -> bytes:
-    doc = Document()
-    sec = doc.sections[0]
-    sec.page_width, sec.page_height = Mm(210), Mm(297)
-    sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Mm(15)
-
-    normal = doc.styles["Normal"]
-    normal.font.name = "Arial"
-    normal.font.size = Pt(L.font)
-
-    p = doc.add_paragraph()
-    run = p.add_run(r.title)
-    run.bold = True
-    run.font.size = Pt(16)
-    p.paragraph_format.space_after = Pt(2)
-
-    p = doc.add_paragraph()
-    if r.meta:
-        run = p.add_run(r.meta)
-        run.font.size = Pt(9)
-        run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
-    p.paragraph_format.space_after = Pt(8)
-
-    for line in L.body.split("\n"):
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(0)
-        p.paragraph_format.line_spacing = Pt(L.font * LEAD)
-        if line.strip():
-            p.add_run(line).font.size = Pt(L.font)
-
-    if r.photos:
-        gap = doc.add_paragraph()
-        gap.paragraph_format.space_after = Pt(0)
-        gap.paragraph_format.line_spacing = Pt(GAP)
-        rows = math.ceil(len(r.photos) / L.cols)
-        table = doc.add_table(rows=rows, cols=L.cols)
-        table.autofit = False
-        for i, (photo, (w, h)) in enumerate(zip(r.photos, L.sizes)):
-            row, col = divmod(i, L.cols)
-            cell = table.cell(row, col)
-            cell.width = Pt(L.box_w)
-            para = cell.paragraphs[0]
-            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            para.paragraph_format.space_after = Pt(0)
-            para.add_run().add_picture(io.BytesIO(photo), width=Pt(w * 0.94))
-
-    tail = doc.add_paragraph()  # Word требует абзац после таблицы
-    tail.paragraph_format.space_after = Pt(0)
-    tail.paragraph_format.line_spacing = Pt(1)
-    tail.add_run().font.size = Pt(1)
-
-    out = io.BytesIO()
-    doc.save(out)
-    return out.getvalue()
-
-
-def build_both(r: Report):
+def build(r: Report):
+    """Возвращает (pdf_bytes, итоговый_текст)."""
     L = compute_layout(r)
-    return build_pdf(r, L), build_docx(r, L), L.body
+    return build_pdf(r, L), L.body

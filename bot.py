@@ -4,15 +4,18 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from PIL import Image, ImageOps
-from telegram import BotCommand, Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
 
 import report
 import storage
+import translate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
@@ -22,14 +25,19 @@ REPORTS_CHAT_ID = int(os.getenv("REPORTS_CHAT_ID") or 0) or None
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
 TEAM = os.getenv("TEAM_NAME", "")
 SETTINGS_FILE = os.getenv("SETTINGS_FILE", "settings.json")
-DEFAULT_TITLE = "Отчёт о проделанной работе"
 MAX_PHOTOS = 12
 
+DEFAULT_TITLES = {
+    "ru": "Отчёт о проделанной работе",
+    "en": "Work Progress Report",
+    "he": "דוח על העבודה שבוצעה",
+}
 FIELDS = {"title": "Заголовок", "author": "Имя автора", "team": "Название команды"}
 
 COMMANDS = [
     ("done", "Собрать отчёт и отправить"),
     ("preview", "Посмотреть PDF (только тебе)"),
+    ("lang", "Язык отчёта и автоперевод"),
     ("list", "Показать черновик"),
     ("edit", "Изменить текст по номеру"),
     ("del", "Удалить текст по номеру"),
@@ -44,7 +52,10 @@ HELP = (
     "Привет! Я собираю отчёты на одну страницу.\n\n"
     "1. Присылай текст и фото (в любом порядке и количестве)\n"
     "2. /preview: посмотреть PDF только себе\n"
-    "3. /done: собрать PDF и DOCX и отправить тебе и в общую группу\n\n"
+    "3. /done: собрать PDF и отправить тебе и в общую группу\n\n"
+    "Язык и перевод:\n"
+    "/lang: выбери язык, на котором пишешь, и включи автоперевод. "
+    "С переводом /done пришлёт PDF на русском, английском и иврите.\n\n"
     "Изменить:\n"
     "/title: заголовок отчёта (только для этого отчёта)\n"
     "/author: имя автора в шапке (запоминается)\n"
@@ -59,8 +70,14 @@ HELP = (
 )
 
 
-# ---------- настройки (имя автора, команда) ----------
+# ---------- настройки (автор, команда, язык): Supabase, иначе локальный файл ----------
 def _load_settings():
+    try:
+        data = storage.load_settings()
+        if data is not None:
+            return data
+    except Exception:
+        log.exception("supabase settings load failed")
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -75,6 +92,13 @@ def user_cfg(uid):
     return SETTINGS.setdefault(str(uid), {})
 
 
+def _push_settings(uid, cfg):
+    try:
+        storage.save_settings(uid, cfg)
+    except Exception:
+        log.exception("supabase settings save failed")
+
+
 def save_cfg(uid, key, value):
     cfg = user_cfg(uid)
     if value:
@@ -85,7 +109,17 @@ def save_cfg(uid, key, value):
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(SETTINGS, f, ensure_ascii=False, indent=1)
     except Exception:
-        log.exception("cannot save settings")
+        pass
+    threading.Thread(target=_push_settings, args=(uid, dict(cfg)), daemon=True).start()
+
+
+def src_lang(uid):
+    lg = user_cfg(uid).get("lang", "ru")
+    return lg if lg in translate.LANGS else "ru"
+
+
+def translate_on(uid):
+    return user_cfg(uid).get("translate") == "1"
 
 
 # ---------- вспомогательное ----------
@@ -170,16 +204,54 @@ def make_field_cmd(field):
     return handler
 
 
+def lang_keyboard(uid):
+    src = src_lang(uid)
+    row = [InlineKeyboardButton(("✅ " if code == src else "") + name, callback_data=f"src:{code}")
+           for code, name in translate.LANGS.items()]
+    tr = "ВКЛ" if translate_on(uid) else "ВЫКЛ"
+    return InlineKeyboardMarkup([row, [InlineKeyboardButton(f"🌐 Автоперевод на 3 языка: {tr}", callback_data="tr")]])
+
+
+async def cmd_lang(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update):
+        return
+    await update.message.reply_text(
+        "Выбери язык, на котором ты пишешь отчёт (с него будет перевод).\n"
+        "Если автоперевод включён, /done пришлёт PDF на русском, английском и иврите.",
+        reply_markup=lang_keyboard(update.effective_user.id),
+    )
+
+
+async def on_lang_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if ALLOWED and uid not in ALLOWED:
+        await q.answer("Нет доступа", show_alert=True)
+        return
+    data = q.data or ""
+    if data.startswith("src:") and data[4:] in translate.LANGS:
+        save_cfg(uid, "lang", data[4:])
+    elif data == "tr":
+        save_cfg(uid, "translate", "" if translate_on(uid) else "1")
+    await q.answer()
+    try:
+        await q.edit_message_reply_markup(reply_markup=lang_keyboard(uid))
+    except Exception:
+        pass  # кнопки не изменились
+
+
 async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
     s = st(ctx)
     uid = update.effective_user.id
     cfg = user_cfg(uid)
+    src = src_lang(uid)
     lines = [
-        f"Заголовок: {s['title'] or DEFAULT_TITLE}",
+        f"Заголовок: {s['title'] or DEFAULT_TITLES[src]}",
         f"Автор: {cfg.get('author') or update.effective_user.full_name}",
         f"Команда: {cfg.get('team') or TEAM or '—'}",
+        f"Язык отчёта: {translate.LANGS[src]}; автоперевод: {'вкл' if translate_on(uid) else 'выкл'}",
         "",
     ]
     if s["texts"]:
@@ -292,20 +364,40 @@ async def on_image(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- сборка ----------
-async def make_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def build_reports(update: Update, ctx: ContextTypes.DEFAULT_TYPE, with_translation=True):
+    """Возвращает (результаты, не_получилось). Результат: (lang, Report, pdf, итоговый_текст).
+    Первым всегда идёт язык, на котором пишет пользователь."""
     s = st(ctx)
     user = update.effective_user
     cfg = user_cfg(user.id)
-    rep = report.Report(
-        title=s["title"] or DEFAULT_TITLE,
-        body="\n\n".join(s["texts"]),
-        author=cfg.get("author") or user.full_name,
-        team=cfg.get("team") or TEAM,
-        date=datetime.now().strftime("%d.%m.%Y"),
-        photos=list(s["photos"]),
-    )
-    pdf, docx, final_body = await asyncio.to_thread(report.build_both, rep)
-    return rep, pdf, docx, final_body
+    src = src_lang(user.id)
+    langs = [src]
+    if with_translation and translate_on(user.id):
+        langs += [lg for lg in translate.LANGS if lg != src]
+
+    body = "\n\n".join(s["texts"])
+    custom_title = s["title"]
+    results, failed = [], []
+    for lg in langs:
+        title, text = custom_title or DEFAULT_TITLES[lg], body
+        if lg != src:
+            try:
+                if custom_title:
+                    title = await asyncio.to_thread(translate.translate_text, custom_title, src, lg)
+                if body:
+                    text = await asyncio.to_thread(translate.translate_text, body, src, lg)
+            except Exception:
+                log.exception("translate to %s failed", lg)
+                failed.append(lg)
+                continue
+        rep = report.Report(
+            title=title, body=text, author=cfg.get("author") or user.full_name,
+            team=cfg.get("team") or TEAM, date=datetime.now().strftime("%d.%m.%Y"),
+            photos=list(s["photos"]), lang=lg,
+        )
+        pdf, final_text = await asyncio.to_thread(report.build, rep)
+        results.append((lg, rep, pdf, final_text))
+    return results, failed
 
 
 async def cmd_preview(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -316,13 +408,14 @@ async def cmd_preview(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Пока пусто. Пришли текст или фото.")
         return
     try:
-        rep, pdf, _, _ = await make_report(update, ctx)
+        results, _ = await build_reports(update, ctx, with_translation=False)
     except Exception:
         log.exception("preview failed")
         await update.message.reply_text("Не получилось собрать предпросмотр 😕")
         return
-    await update.message.reply_document(pdf, filename="preview.pdf",
-                                        caption="Предпросмотр. Никуда не отправлено, /done отправит.")
+    await update.message.reply_document(
+        results[0][2], filename="preview.pdf",
+        caption="Предпросмотр на твоём языке. Никуда не отправлено, /done отправит (с переводом, если он включён).")
 
 
 async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -333,32 +426,52 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Пока пусто. Пришли текст или фото.")
         return
 
-    status = await update.message.reply_text("⏳ Собираю отчёт…")
     user = update.effective_user
+    status = await update.message.reply_text(
+        "⏳ Собираю отчёт и перевожу…" if translate_on(user.id) else "⏳ Собираю отчёт…")
     try:
-        rep, pdf, docx, final_body = await make_report(update, ctx)
+        results, failed = await build_reports(update, ctx)
     except Exception:
         log.exception("build failed")
         await status.edit_text("Не получилось собрать отчёт 😕 Черновик сохранён, попробуй ещё раз.")
         return
+    if not results:
+        await status.edit_text("Не получилось собрать отчёт 😕 Черновик сохранён, попробуй ещё раз.")
+        return
 
+    lg0, rep0, _, final0 = results[0]
     base = f"report_{datetime.now():%Y-%m-%d_%H%M}_{user.id}"
-    caption = f"📄 {rep.title}\n👤 {rep.author} · {rep.date}"
+    multi = len(results) > 1
+    caption = f"📄 {rep0.title}\n👤 {rep0.author} · {rep0.date}"
 
-    await update.message.reply_document(pdf, filename=base + ".pdf")
-    await update.message.reply_document(docx, filename=base + ".docx")
+    def fname(lg):
+        return f"{base}_{lg}.pdf" if multi else f"{base}.pdf"
+
+    def media(with_caption):
+        return [InputMediaDocument(pdf, filename=fname(lg), caption=(caption if with_caption and i == 0 else None))
+                for i, (lg, _, pdf, _) in enumerate(results)]
+
+    if multi:
+        await update.message.reply_media_group(media(False))
+    else:
+        await update.message.reply_document(results[0][2], filename=fname(lg0))
+    if failed:
+        await update.message.reply_text("⚠️ Не удалось перевести на: " + ", ".join(translate.LANGS[l] for l in failed)
+                                        + ". Остальные файлы готовы, можно попробовать ещё раз позже.")
 
     if REPORTS_CHAT_ID:
         try:
-            await ctx.bot.send_document(REPORTS_CHAT_ID, pdf, filename=base + ".pdf", caption=caption)
-            await ctx.bot.send_document(REPORTS_CHAT_ID, docx, filename=base + ".docx")
+            if multi:
+                await ctx.bot.send_media_group(REPORTS_CHAT_ID, media(True))
+            else:
+                await ctx.bot.send_document(REPORTS_CHAT_ID, results[0][2], filename=fname(lg0), caption=caption)
         except Exception:
             log.exception("send to group failed")
             await update.message.reply_text("⚠️ Не смог отправить в общую группу (бот добавлен в неё?).")
 
     try:
-        await asyncio.to_thread(storage.save, user.id, rep.author, rep.title, final_body,
-                                len(rep.photos), pdf, docx, base)
+        await asyncio.to_thread(storage.save, user.id, rep0.author, rep0.title, final0, len(rep0.photos),
+                                lg0, {lg: pdf for lg, _, pdf, _ in results}, base)
     except Exception:
         log.exception("supabase failed")
 
@@ -368,6 +481,7 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await status.delete()
 
 
+# ---------- запуск ----------
 def start_health_server():
     """Для хостингов (Render и т.п.), которым нужен открытый порт."""
     port = os.getenv("PORT")
@@ -386,6 +500,22 @@ def start_health_server():
     threading.Thread(target=HTTPServer(("0.0.0.0", int(port)), H).serve_forever, daemon=True).start()
 
 
+def start_keepalive():
+    """Раз в 12 часов трогаем Supabase, чтобы бесплатный проект не уходил в паузу."""
+    if not storage.enabled():
+        return
+
+    def loop():
+        while True:
+            try:
+                storage.ping()
+            except Exception:
+                log.exception("supabase ping failed")
+            time.sleep(12 * 3600)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 async def post_init(app: Application):
     try:
         await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
@@ -400,6 +530,8 @@ def main():
     app.add_handler(CommandHandler("chatid", cmd_chatid))
     for field in FIELDS:
         app.add_handler(CommandHandler(field, make_field_cmd(field)))
+    app.add_handler(CommandHandler("lang", cmd_lang))
+    app.add_handler(CallbackQueryHandler(on_lang_button))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("edit", cmd_edit))
     app.add_handler(CommandHandler("del", cmd_del))
@@ -410,6 +542,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     start_health_server()
+    start_keepalive()
     asyncio.set_event_loop(asyncio.new_event_loop())  # нужно для Python 3.14+
     app.run_polling(drop_pending_updates=True)
 
