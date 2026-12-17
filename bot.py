@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -516,6 +517,25 @@ def start_keepalive():
     threading.Thread(target=loop, daemon=True).start()
 
 
+def start_selfping():
+    """Render сам задаёт RENDER_EXTERNAL_URL. Обращаемся к своему адресу каждые 10 минут,
+    чтобы бесплатный сервис не засыпал (засыпает после 15 минут без входящих запросов)."""
+    url = os.getenv("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+
+    def loop():
+        time.sleep(60)
+        while True:
+            try:
+                urllib.request.urlopen(url, timeout=30).read()
+            except Exception as e:
+                log.warning("self-ping failed: %s", e)
+            time.sleep(10 * 60)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 async def post_init(app: Application):
     try:
         await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
@@ -543,8 +563,9 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     start_health_server()
     start_keepalive()
+    start_selfping()
     asyncio.set_event_loop(asyncio.new_event_loop())  # нужно для Python 3.14+
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling()  # сообщения, пришедшие пока бот спал, обработаются после пробуждения
 
 
 if __name__ == "__main__":
