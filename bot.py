@@ -387,9 +387,9 @@ async def build_reports(update: Update, ctx: ContextTypes.DEFAULT_TYPE, with_tra
                     title = await asyncio.to_thread(translate.translate_text, custom_title, src, lg)
                 if body:
                     text = await asyncio.to_thread(translate.translate_text, body, src, lg)
-            except Exception:
+            except Exception as e:
                 log.exception("translate to %s failed", lg)
-                failed.append(lg)
+                failed.append((lg, str(e)))
                 continue
         rep = report.Report(
             title=title, body=text, author=cfg.get("author") or user.full_name,
@@ -457,8 +457,9 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_document(results[0][2], filename=fname(lg0))
     if failed:
-        await update.message.reply_text("⚠️ Не удалось перевести на: " + ", ".join(translate.LANGS[l] for l in failed)
-                                        + ". Остальные файлы готовы, можно попробовать ещё раз позже.")
+        await update.message.reply_text(
+            "⚠️ Не удалось перевести на: " + ", ".join(translate.LANGS[l] for l, _ in failed)
+            + ". Остальные файлы готовы, можно попробовать ещё раз позже.\nПричина: " + failed[0][1][:400])
 
     if REPORTS_CHAT_ID:
         try:
